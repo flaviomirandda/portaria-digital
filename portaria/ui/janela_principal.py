@@ -15,12 +15,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from portaria.validacao import (
+    cpf_valido,
+    mascarar_documento,
+    normalizar_documento,
+    normalizar_nome,
+)
+
 SETORES = ["Secretaria", "Coordenação", "Laboratório"]
 CRACHAS = [f"V-{n:02d}" for n in range(1, 11)]
 COLUNAS = ["Visita", "Nome", "CPF", "Setor", "Crachá", "Entrada"]
 
-def somente_digitos(texto):
-    return "".join(c for c in texto if c.isdigit())
 
 class JanelaPrincipal(QWidget):
     def __init__(self):
@@ -42,14 +47,14 @@ class JanelaPrincipal(QWidget):
         self.combo_setor = QComboBox()
         self.combo_setor.addItem("Selecione um setor")
         self.combo_setor.addItems(SETORES)
-        self.botao_entrada = QPushButton("Registrar entrada")
-        self.botao_limpar = QPushButton("Limpar campos")
+        self.botao_entrada = QPushButton("&Registrar entrada")  # Alt+R
+        self.botao_limpar = QPushButton("&Limpar campos")      # Alt+L
         self.mensagem = QLabel("Informe o CPF do visitante.")
 
         formulario = QFormLayout()
-        formulario.addRow("CPF:", self.campo_cpf)
-        formulario.addRow("Nome:", self.campo_nome)
-        formulario.addRow("Setor:", self.combo_setor)
+        formulario.addRow("&CPF:", self.campo_cpf)    # Alt+C
+        formulario.addRow("&Nome:", self.campo_nome)  # Alt+N
+        formulario.addRow("S&etor:", self.combo_setor)  # Alt+E
 
         botoes = QHBoxLayout()
         botoes.addWidget(self.botao_entrada)
@@ -65,7 +70,7 @@ class JanelaPrincipal(QWidget):
         self.tabela.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tabela.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.tabela.verticalHeader().setVisible(False)
-        self.botao_saida = QPushButton("Registrar saída da visita selecionada")
+        self.botao_saida = QPushButton("Registrar &saída da visita selecionada")  # Alt+S
         self.contador = QLabel()
 
         layout = QVBoxLayout()
@@ -89,17 +94,23 @@ class JanelaPrincipal(QWidget):
         self.atualizar_tabela()
 
     def buscar_visitante(self):
-        cpf = somente_digitos(self.campo_cpf.text())
+        cpf = normalizar_documento(self.campo_cpf.text())
         if cpf in self.visitantes:
             self.campo_nome.setText(self.visitantes[cpf])
+            self.campo_nome.setReadOnly(True)
             self.mensagem.setText("Visitante já cadastrado. Escolha o setor.")
+        else:
+            if self.campo_nome.isReadOnly():
+                self.campo_nome.clear()
+            self.campo_nome.setReadOnly(False)
 
     def registrar_entrada(self):
-        cpf = somente_digitos(self.campo_cpf.text())
-        nome = " ".join(self.campo_nome.text().split())
+        cpf = normalizar_documento(self.campo_cpf.text())
+        nome_digitado = normalizar_nome(self.campo_nome.text())
+        nome = self.visitantes.get(cpf, nome_digitado)
 
-        if len(cpf) != 11:
-            self.mensagem.setText("O CPF precisa ter 11 dígitos.")
+        if not cpf_valido(cpf):
+            self.mensagem.setText("CPF inválido. Confira os 11 dígitos.")
             self.campo_cpf.setFocus()
             return
         if not nome:
@@ -109,11 +120,19 @@ class JanelaPrincipal(QWidget):
         if self.combo_setor.currentIndex() == 0:
             self.mensagem.setText("Selecione o setor de destino.")
             return
+        if any(visita["cpf"] == cpf for visita in self.presentes()):
+            self.mensagem.setText(
+                f"{nome} já está no prédio. Registre a saída antes."
+            )
+            return
         if not self.crachas_livres:
-            self.mensagem.setText("Não há crachá disponível. Aguarde uma devolução.")
+            self.mensagem.setText(
+                "Não há crachá disponível. Aguarde uma devolução."
+            )
             return
 
-        self.visitantes[cpf] = nome
+        # Só modifica o estado depois que todas as regras foram atendidas.
+        self.visitantes.setdefault(cpf, nome)
         cracha = self.crachas_livres.pop(0)
         self.visitas.append({
             "id": self.proximo_id,
@@ -126,7 +145,9 @@ class JanelaPrincipal(QWidget):
         self.proximo_id += 1
 
         self.limpar_campos()
-        self.mensagem.setText(f"Entrada registrada. Entregue o crachá {cracha}.")
+        self.mensagem.setText(
+            f"Entrada registrada. Entregue o crachá {cracha}."
+        )
         self.atualizar_tabela()
 
     def registrar_saida(self):
@@ -149,24 +170,38 @@ class JanelaPrincipal(QWidget):
     def atualizar_tabela(self):
         termo = self.campo_filtro.text().strip().lower()
         linhas = []
-        for v in self.presentes():
-            texto = f"{self.visitantes[v['cpf']]} {v['setor']}".lower()
+        for visita in self.presentes():
+            texto = (
+                f"{self.visitantes[visita['cpf']]} {visita['setor']}"
+            ).lower()
             if termo in texto:
-                linhas.append(v)
+                linhas.append(visita)
 
         self.tabela.setRowCount(len(linhas))
-        for i, v in enumerate(linhas):
-            valores = [v["id"], self.visitantes[v["cpf"]], v["cpf"],
-                       v["setor"], v["cracha"], v["entrada"]]
+        for i, visita in enumerate(linhas):
+            valores = [
+                visita["id"],
+                self.visitantes[visita["cpf"]],
+                mascarar_documento(visita["cpf"]),
+                visita["setor"],
+                visita["cracha"],
+                visita["entrada"],
+            ]
             for j, valor in enumerate(valores):
                 self.tabela.setItem(i, j, QTableWidgetItem(str(valor)))
 
+        # Fora dos dois laços: evita repetir a saída sobre uma linha antiga.
+        self.tabela.clearSelection()
+        self.tabela.setCurrentCell(-1, -1)
+
         self.contador.setText(
-            f"No prédio: {len(self.presentes())} | Crachás livres: {len(self.crachas_livres)}"
+            f"No prédio: {len(self.presentes())} | "
+            f"Crachás livres: {len(self.crachas_livres)}"
         )
 
     def limpar_campos(self):
         self.campo_cpf.clear()
         self.campo_nome.clear()
+        self.campo_nome.setReadOnly(False)
         self.combo_setor.setCurrentIndex(0)
         self.campo_cpf.setFocus()
